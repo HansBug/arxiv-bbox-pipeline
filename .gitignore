@@ -1,0 +1,57 @@
+# LaTeX aux / intermediate files
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.brf
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bboxinfo
+*.bcf
+*.run.xml
+*.snm
+*.nav
+*.vrb
+
+# downloaded / compiled papers  (heavy; usually regenerated)
+papers/*/
+!papers/.gitkeep
+out/*/
+!out/.gitkeep
+dataset/images/
+dataset/labels/
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# editors / OS
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# test scratch
+src/test_*.tex
+src/test_*.pdf
+src/test_*.aux
+src/test_*.bboxinfo
+src/test_*.log
+src/test_*.fls
+src/test_*.fdb_latexmk
+
+# local scratch
+tmp/
+scratch/
+*.tar.gz
+dataset/*
+!dataset/.gitkeep
