@@ -204,25 +204,30 @@ def tex_sp_to_pdf_y(y_sp, page_h_pdf_pt):
 
 # ---------------------- Phase 7 — PDF content analysis ----------------------
 def page_content_blocks(page: fitz.Page):
-    """Return list of {kind, bbox} for text blocks, image/drawing rects."""
+    """Return list of {kind, bbox, text} for text LINES (finer than pymupdf's
+    "blocks" mode, which sometimes merges an equation with the surrounding
+    paragraph), plus image and vector-drawing rects."""
     blocks = []
-    # text blocks
-    for b in page.get_text("blocks"):
-        # blocks returns tuple (x0,y0,x1,y1, text, block_no, type)
-        x0, y0, x1, y1 = b[0], b[1], b[2], b[3]
-        text = b[4] if len(b) > 4 else ""
-        if x1 - x0 < 1 or y1 - y0 < 1: continue
-        blocks.append({"kind": "text", "bbox": (x0, y0, x1, y1), "text": text})
+    # text LINES (from dict mode)
+    d = page.get_text("dict")
+    for pb in d.get("blocks", []):
+        if pb.get("type", 0) != 0: continue  # 0 = text block
+        for line in pb.get("lines", []):
+            bb = line.get("bbox")
+            if not bb: continue
+            x0, y0, x1, y1 = bb
+            if x1 - x0 < 1 or y1 - y0 < 1: continue
+            text = "".join(s.get("text", "") for s in line.get("spans", []))
+            blocks.append({"kind": "text", "bbox": (x0, y0, x1, y1), "text": text})
     # images (raster)
     for inf in page.get_image_info(hashes=False, xrefs=True):
         bb = inf.get("bbox")
         if bb:
             blocks.append({"kind": "image", "bbox": bb})
     # vector drawings (tikz, table rules, etc.)
-    for d in page.get_drawings():
-        r = d.get("rect")
+    for dr in page.get_drawings():
+        r = dr.get("rect")
         if r is None: continue
-        # filter zero-area
         if r.width < 1 and r.height < 1: continue
         blocks.append({"kind": "draw", "bbox": (r.x0, r.y0, r.x1, r.y1)})
     return blocks
@@ -479,11 +484,114 @@ def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_id
             out.append({"cat": "figure", "bbox": u,
                         "src": f"ENV-tikz:{sg['sm']['id']}/{sg['em']['id']}"})
 
+    # Helper: a candidate collector that only filters by y, not x. Used for
+    # categories where the start-mark x-position is unreliable (notably
+    # equation / align / gather / listing — amsmath and other envs place the
+    # whatsit at arbitrary points inside the math/vertical list).
+    def collect_candidates_y_only(g):
+        cands = []
+        page_number_y_thresh = page_h - 40
+        for b in blocks:
+            bb = b["bbox"]
+            if bb[1] > page_number_y_thresh and (bb[2]-bb[0]) < 50: continue
+            if not rect_center_in_y(bb, g["y_top"], g["y_bot"]): continue
+            cands.append(b)
+        return cands
+
+    # Detect paper column layout on this page from text-block x-extents.
+    # Returns a list of (col_left, col_right) for each detected column.
+    def detect_columns():
+        text_bbs = [b["bbox"] for b in blocks if b["kind"] == "text"]
+        if not text_bbs: return [(40, page_w - 40)]
+        # Cluster block x-extents. For 2-column, we expect two distinct x0 clusters.
+        # Use a simple 1D gap-based clustering on x0 values.
+        x0s = sorted({round(b[0], 1) for b in text_bbs})
+        if not x0s: return [(40, page_w - 40)]
+        clusters = [[x0s[0]]]
+        for x in x0s[1:]:
+            if x - clusters[-1][-1] > 30:  # big horizontal gap = new column start
+                clusters.append([x])
+            else:
+                clusters[-1].append(x)
+        # For each cluster of x0, find the rightmost x1 of blocks that start near it.
+        columns = []
+        for cl in clusters:
+            col_left = min(cl)
+            # blocks whose x0 is within ±20 of any value in cluster
+            col_blocks = [b for b in text_bbs if any(abs(b[0] - x) < 20 for x in cl)]
+            if not col_blocks: continue
+            col_right = max(b[2] for b in col_blocks)
+            # Only keep clusters with non-trivial width
+            if col_right - col_left > 80:
+                columns.append((col_left, col_right))
+        if not columns:
+            return [(40, page_w - 40)]
+        # Sort columns left-to-right
+        columns.sort()
+        return columns
+
+    columns = detect_columns()
+    def column_for_x(x):
+        """Return the (left, right) of the column whose interior contains x; else widest col."""
+        for cl, cr in columns:
+            if cl - 10 <= x <= cr + 10:
+                return cl, cr
+        # fallback to the widest column
+        return max(columns, key=lambda c: c[1] - c[0])
+
+    # Right-side equation-number regex, e.g. "(1)", "(3.14)", "(2a)"
+    EQ_NUM_RE = re.compile(r"^\s*\(\s*[\dA-Za-z.\-]+\s*\)\s*$")
+
     # ---- Other envs: equation, table_cap, listing, algorithm ----
     for g in other_env_ranges:
         cat = g["cat"]
-        cands, x_lo, x_hi = collect_candidates(g)
         sm, em = g["sm"], g["em"]
+        # For equations the mark x is unreliable → ignore x filter
+        # and later clip by the column, not by start_x + lw.
+        if cat == "equation":
+            cands = collect_candidates_y_only(g)
+            if not cands:
+                continue
+            # Separate equation-number text block(s) (right-aligned short "(N)") from the core formula.
+            num_bbs, core_bbs = [], []
+            # Figure out which column this equation is in based on where content sits.
+            # Use the rightmost x1 among candidate blocks — a "(N)" label sits at the
+            # column's right edge in amsmath.
+            ref_x = max(c["bbox"][2] for c in cands)
+            col_l, col_r = column_for_x(ref_x)
+            for c in cands:
+                t = c.get("text", "").strip()
+                bb = c["bbox"]
+                is_narrow = (bb[2] - bb[0]) < 60
+                is_right_aligned = bb[2] > col_r - 40
+                if c["kind"] == "text" and is_narrow and is_right_aligned and EQ_NUM_RE.match(t):
+                    num_bbs.append(bb)
+                else:
+                    core_bbs.append(bb)
+            if core_bbs:
+                core_u = union_bbox(core_bbs)
+                # Skip impossibly large bboxes (cross-column spurious matches)
+                if core_u[2] - core_u[0] < (col_r - col_l) * 1.05:
+                    out.append({"cat": "equation", "bbox": core_u, "src": f"ENV:{sm['id']}/{em['id']} core"})
+                    line_parts = core_bbs + num_bbs
+                    line_u = union_bbox(line_parts)
+                    line_u = (min(line_u[0], col_l), line_u[1],
+                              max(line_u[2], col_r), line_u[3])
+                    out.append({"cat": "equation_line", "bbox": line_u, "src": f"ENV:{sm['id']}/{em['id']} line"})
+            continue
+
+        # Listings / algorithms / other (table_cap handled separately below): y-only
+        # but keep mark-x as a soft hint, widening x fallback to the detected column.
+        if cat in ("listing", "algorithm"):
+            cands = collect_candidates_y_only(g)
+            if not cands:
+                continue
+            u = union_bbox([c["bbox"] for c in cands])
+            out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
+            continue
+
+        # table_cap — use mark x-range (reliable for floats)
+        cands, x_lo, x_hi = collect_candidates(g)
         if not cands:
             if g["x_lo"] is not None and g["x_hi"] is not None:
                 u = (g["x_lo"], g["y_top"], g["x_hi"], g["y_bot"])
@@ -579,8 +687,8 @@ def render_and_emit(pdf_path: Path, paper_info, env_ranges, imgs, out_dir: Path,
         vis = img.copy()
         draw = ImageDraw.Draw(vis)
         colors = {"figure":"#2068d8", "figure_cap":"#e03030", "table":"#1c9c5a",
-                  "table_cap":"#f07030", "equation":"#a030a0", "listing":"#705020",
-                  "algorithm":"#d0a020"}
+                  "table_cap":"#f07030", "equation":"#a030a0", "equation_line":"#60a0d0",
+                  "listing":"#705020", "algorithm":"#d0a020"}
         # Draw larger boxes first so inner ones stack on top
         order = sorted(bboxes, key=lambda b: -((b["bbox"][2]-b["bbox"][0])*(b["bbox"][3]-b["bbox"][1])))
         label_stack = {}
@@ -601,7 +709,8 @@ def render_and_emit(pdf_path: Path, paper_info, env_ranges, imgs, out_dir: Path,
     return all_records
 
 # ---------------------- Driver ----------------------
-CLASS_LIST = ["figure", "figure_cap", "table", "table_cap", "equation", "listing", "algorithm"]
+CLASS_LIST = ["figure", "figure_cap", "table", "table_cap",
+              "equation", "equation_line", "listing", "algorithm"]
 
 def run(src_dir: Path, out_dir: Path, dpi=150):
     main_tex = find_main_tex(src_dir)
