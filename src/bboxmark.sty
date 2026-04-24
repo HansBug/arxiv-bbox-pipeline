@@ -1,28 +1,45 @@
-%% bboxmark.sty -- record exact bboxes of structural elements during compile
-%% Uses zref-savepos + \sbox; produces NO visible output.
+%% bboxmark.sty -- invisible LaTeX-native bbox extraction.
+%% For each structural element we record its EXACT tight box dimensions
+%% (w/h/d) from LaTeX (via \sbox / \setbox), plus the final x/y position of
+%% its top-left corner (via \zsavepos whatsit). The Python pipeline then
+%% reconstructs bbox = (x, y_from_top - h, x + w, y_from_top + d) with zero
+%% reliance on post-hoc PDF content heuristics.
 \NeedsTeXFormat{LaTeX2e}
-\ProvidesPackage{bboxmark}[2026/04/24 bbox instrumentation, invisible]
+\ProvidesPackage{bboxmark}[2026/04/24 LaTeX-native bbox instrumentation]
 
 \RequirePackage{zref-savepos}
 \RequirePackage{zref-abspage}
 \RequirePackage{etoolbox}
+\RequirePackage{environ}
 
-%% Make savepos labels also record abspage so we know the page per mark.
 \zref@addprop{savepos}{abspage}
 
 \newcounter{bbox@c}
 \newwrite\bbox@info
+\newsavebox\bbox@mbox
 
 \AtBeginDocument{%
   \immediate\openout\bbox@info=\jobname.bboxinfo\relax
-  \immediate\write\bbox@info{# bboxinfo v1 unit=sp}%
+  \immediate\write\bbox@info{# bboxinfo v2 unit=sp}%
   \immediate\write\bbox@info{PAPER w=\the\paperwidth\space h=\the\paperheight}%
 }
 \AtEndDocument{\immediate\closeout\bbox@info}
 
-%% Save pos + write association (id -> category, role, linewidth)
-%% \linewidth is recorded so we can reconstruct the float's x extent (since the
-%% whatsit only gives a single x coordinate, not a width).
+%% ---------------- low level: mark current point + write line ----------------
+
+%% \bbox@placemark{<id>} — drops a zero-width whatsit at the current horizontal
+%% point, inside an hbox so it survives math mode.
+\newcommand{\bbox@placemark}[1]{\rlap{\hbox{\zsavepos{#1}}}}
+
+%% Emit a line describing a measured box.  Args:
+%%   #1 id     #2 category     #3 box register (\wd/\ht/\dp)
+\newcommand{\bbox@emit@box}[3]{%
+  \edef\bbox@line{BOX id=#1 cat=#2 w=\the\wd#3\space h=\the\ht#3\space d=\the\dp#3}%
+  \immediate\write\bbox@info{\bbox@line}%
+}
+
+%% Emit a simple range-style MARK line (used for containers that we cannot
+%% easily sbox, e.g. multi-page floats).
 \newcommand{\bbox@mark}[2]{%
   \stepcounter{bbox@c}%
   \edef\bbox@id{bb\arabic{bbox@c}}%
@@ -31,25 +48,102 @@
   \immediate\write\bbox@info{\bbox@line}%
 }
 
-%% Hook an environment: mark start after \begin, end before \end.
-%% For regular envs, \AtBeginEnvironment / \AtEndEnvironment are fine.
-\newcommand{\bbox@hookenv}[2]{%
+%% Disable output-routine-visible side-effects during a measurement pass
+%% (\label, \refstepcounter etc. would otherwise fire twice).
+\newcommand{\bbox@silence@writes}{%
+  \let\label\@gobble
+  \let\tag\@gobble
+  \let\tag@gobble\@gobble
+  \let\protected@write\@gobbletwo
+  \let\addcontentsline\@gobblethree
+  \let\@bsphack\relax
+  \let\@esphack\relax
+}
+
+%% ---------------- display-math envs ----------------
+
+%% For each display-math env, capture BODY via environ's \BODY, measure TIGHT
+%% dimensions with \sbox{$\displaystyle\BODY$}, then render via the *original*
+%% env and place a zsavepos at the math's left edge.
+\newcommand{\bbox@patchmath}[2]{%
+  %% #1 = env name, #2 = category
+  \expandafter\let\csname bbox@orig@#1\expandafter\endcsname\csname #1\endcsname
+  \expandafter\let\csname bbox@orig@end#1\expandafter\endcsname\csname end#1\endcsname
+  \RenewEnviron{#1}{%
+    \stepcounter{bbox@c}%
+    \edef\bbox@id{bb\arabic{bbox@c}}%
+    %% \sbox inside a \begingroup...\endgroup would lose the box on endgroup
+    %% (setbox is local by default). Keep it at the outer scope. \label / \tag
+    %% inside the sbox have no side-effect because the box is measured and
+    %% then discarded; any \protected@write whatsits they attach never ship.
+    \sbox\bbox@mbox{$\displaystyle\BODY$}%
+    \edef\bbox@line{DISPLAY id=\bbox@id\space cat=#2\space w=\the\wd\bbox@mbox\space h=\the\ht\bbox@mbox\space d=\the\dp\bbox@mbox\space lw=\the\linewidth\space cw=\the\columnwidth\space tw=\the\textwidth}%
+    \immediate\write\bbox@info{\bbox@line}%
+    \csname bbox@orig@#1\endcsname
+      \bbox@placemark{\bbox@id}%
+      \BODY
+    \csname bbox@orig@end#1\endcsname
+  }%
+}
+
+%% Multi-row display math (align, gather, multline, eqnarray) cannot be
+%% cleanly sboxed because amsmath's internal \halign / \start@align
+%% machinery doesn't survive being re-emitted inside a container.  For these
+%% we fall back to start/end env marks + line-level PDF content on the
+%% Python side.  They get tight y-range from the marks; x-range is the
+%% content-union clipped to column.
+\newcommand{\bbox@hookmath}[2]{%
   \AtBeginEnvironment{#1}{\bbox@mark{#2}{start}}%
   \AtEndEnvironment{#1}{\bbox@mark{#2}{end}}%
 }
 
-%% For float envs (figure, table, ...), \AtBeginEnvironment fires BEFORE
-%% \@float opens the internal vbox, so the start whatsit would land in the
-%% outer text flow, not inside the float. Redefine the env control sequence
-%% to consume its optional placement argument, forward to the original, then
-%% emit our start mark (which now runs INSIDE the float vbox).
-%% The end part works fine with \AtEndEnvironment.
+\AtBeginDocument{%
+  \@ifundefined{equation}{}{\bbox@patchmath{equation}{equation}}%
+  \@ifundefined{equation*}{}{\bbox@patchmath{equation*}{equation}}%
+  \@ifundefined{displaymath}{}{\bbox@patchmath{displaymath}{equation}}%
+}
+\bbox@hookmath{align}{equation}
+\bbox@hookmath{align*}{equation}
+\bbox@hookmath{gather}{equation}
+\bbox@hookmath{gather*}{equation}
+\bbox@hookmath{multline}{equation}
+\bbox@hookmath{multline*}{equation}
+\bbox@hookmath{eqnarray}{equation}
+\bbox@hookmath{eqnarray*}{equation}
+
+%% ---------------- \includegraphics ----------------
+\AtBeginDocument{%
+  \@ifundefined{includegraphics}{}{%
+    \let\bbox@orig@includegraphics\includegraphics
+    \def\includegraphics{\@ifnextchar[{\bbox@inc@opt}{\bbox@inc@noopt}}%
+  }%
+}
+\def\bbox@inc@opt[#1]#2{%
+  \sbox\bbox@mbox{\bbox@orig@includegraphics[#1]{#2}}%
+  \bbox@place@img
+}
+\def\bbox@inc@noopt#1{%
+  \sbox\bbox@mbox{\bbox@orig@includegraphics{#1}}%
+  \bbox@place@img
+}
+\def\bbox@place@img{%
+  \stepcounter{bbox@c}%
+  \edef\bbox@id{bb\arabic{bbox@c}}%
+  \edef\bbox@line{IMG id=\bbox@id\space cat=figure\space w=\the\wd\bbox@mbox\space h=\the\ht\bbox@mbox\space d=\the\dp\bbox@mbox}%
+  \immediate\write\bbox@info{\bbox@line}%
+  \leavevmode
+  \bbox@placemark{\bbox@id}\usebox\bbox@mbox
+}
+
+%% ---------------- Float containers: figure / table / algorithm ----------------
+%% These cannot be sboxed wholesale (LaTeX's output routine places them later),
+%% so we keep the start/end mark approach (y-range from two whatsits inside the
+%% float's internal vbox).  The start mark is injected AFTER \@float opens the
+%% vbox by redefining the control sequence to consume its optional placement
+%% argument first.
 \newcommand{\bbox@patchfloat}[2]{%
-  %% #1 = env name as used in \begin{...} (e.g. figure, figure*, table, table*)
-  %% #2 = category
   \expandafter\ifx\csname #1\endcsname\relax\else
     \expandafter\let\csname bbox@orig@#1\expandafter\endcsname\csname #1\endcsname
-    %% Save orig, redefine to peek for optional arg
     \expandafter\def\csname #1\endcsname{%
       \@ifnextchar[{\csname bbox@#1@opt\endcsname}{\csname bbox@#1@noopt\endcsname}%
     }%
@@ -63,67 +157,47 @@
   \AtEndEnvironment{#1}{\bbox@mark{#2}{end}}%
 }
 
+%% Patch \@endfloatbox (LaTeX's vbox closer for floats). After the vbox is
+%% closed, \@currbox holds the fully-measured float; emit its dimensions.
+\AtBeginDocument{%
+  \@ifundefined{@endfloatbox}{}{%
+    \let\bbox@orig@endfloatbox\@endfloatbox
+    \def\@endfloatbox{%
+      \bbox@orig@endfloatbox
+      \bbox@emit@floatdim
+    }%
+  }%
+}
+\def\bbox@emit@floatdim{%
+  \stepcounter{bbox@c}%
+  \edef\bbox@id{bb\arabic{bbox@c}}%
+  \edef\bbox@line{FLOAT id=\bbox@id\space cat=\@captype\space w=\the\wd\@currbox\space h=\the\ht\@currbox\space d=\the\dp\@currbox}%
+  \immediate\write\bbox@info{\bbox@line}%
+}
+
 \AtBeginDocument{%
   \bbox@patchfloat{figure}{figure_cap}%
   \bbox@patchfloat{figure*}{figure_cap}%
   \bbox@patchfloat{table}{table_cap}%
   \bbox@patchfloat{table*}{table_cap}%
+  \bbox@patchfloat{algorithm}{algorithm}%
+  \bbox@patchfloat{algorithm*}{algorithm}%
 }
-\bbox@hookenv{equation}{equation}
-\bbox@hookenv{equation*}{equation}
-\bbox@hookenv{align}{equation}
-\bbox@hookenv{align*}{equation}
-\bbox@hookenv{gather}{equation}
-\bbox@hookenv{gather*}{equation}
-\bbox@hookenv{multline}{equation}
-\bbox@hookenv{multline*}{equation}
-\bbox@hookenv{eqnarray}{equation}
-\bbox@hookenv{eqnarray*}{equation}
+
+%% Listings / verbatim / tikz / wrap — use simple start/end env marks.
+\newcommand{\bbox@hookenv}[2]{%
+  \AtBeginEnvironment{#1}{\bbox@mark{#2}{start}}%
+  \AtEndEnvironment{#1}{\bbox@mark{#2}{end}}%
+}
 \bbox@hookenv{lstlisting}{listing}
 \bbox@hookenv{verbatim}{listing}
 \bbox@hookenv{minted}{listing}
-%% algorithm envs: patch like float (placed with [h]/[t] placement arg);
-%% don't also hook algorithmic, it's nested inside and causes duplicates.
-\AtBeginDocument{%
-  \@ifundefined{algorithm}{}{\bbox@patchfloat{algorithm}{algorithm}}%
-  \@ifundefined{algorithm*}{}{\bbox@patchfloat{algorithm*}{algorithm}}%
-}
 \bbox@hookenv{tikzpicture}{figure}
 \bbox@hookenv{pgfpicture}{figure}
-%% Wrap envs: keep hooked with dedicated categories so we know IMGs inside them exist,
-%% but the env y-range is unreliable (marks are in outer paragraph flow). The pipeline
-%% ignores wrap env bboxes and derives figure_cap from IMG + nearby caption text.
 \bbox@hookenv{wrapfigure}{wrapfigure}
 \bbox@hookenv{wraptable}{wraptable}
 \bbox@hookenv{sidewaysfigure}{figure_cap}
 \bbox@hookenv{sidewaystable}{table_cap}
 \bbox@hookenv{SCfigure}{figure_cap}
-\bbox@hookenv{displaymath}{equation}
-\bbox@hookenv{math}{equation}
 
-%% Patch \includegraphics: measure the box, then emit the mark INSIDE a
-%% zero-width rlap that is placed in the same horizontal list as the image,
-%% so the whatsit's final x coincides with the image's left edge (post-centering).
-\newsavebox{\bbox@sb}
-\AtBeginDocument{%
-  \@ifundefined{includegraphics}{}{%
-    \let\bbox@orig@includegraphics\includegraphics
-    \def\includegraphics{\@ifnextchar[{\bbox@inc@opt}{\bbox@inc@noopt}}%
-  }%
-}
-\def\bbox@inc@opt[#1]#2{%
-  \sbox\bbox@sb{\bbox@orig@includegraphics[#1]{#2}}%
-  \bbox@place@img
-}
-\def\bbox@inc@noopt#1{%
-  \sbox\bbox@sb{\bbox@orig@includegraphics{#1}}%
-  \bbox@place@img
-}
-\def\bbox@place@img{%
-  \stepcounter{bbox@c}%
-  \edef\bbox@id{bb\arabic{bbox@c}}%
-  \edef\bbox@line{IMG id=\bbox@id\space cat=figure\space w=\the\wd\bbox@sb\space h=\the\ht\bbox@sb\space d=\the\dp\bbox@sb}%
-  \immediate\write\bbox@info{\bbox@line}%
-  \leavevmode
-  \rlap{\zsavepos{\bbox@id}}\usebox\bbox@sb
-}
+\endinput

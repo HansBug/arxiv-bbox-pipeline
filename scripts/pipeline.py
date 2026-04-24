@@ -96,6 +96,8 @@ def compile_pdf(src_dir: Path, main_tex: Path, timeout=300):
 # ---------------------- Phase 4 — parse marks ----------------------
 MARK_RE = re.compile(r"MARK id=(\S+) cat=(\S+) role=(\S+)(?: lw=(\S+))?(?: cw=(\S+))?(?: tw=(\S+))?")
 IMG_RE  = re.compile(r"IMG id=(\S+) cat=(\S+) w=(\S+) h=(\S+) d=(\S+)")
+DISPLAY_RE = re.compile(r"DISPLAY id=(\S+) cat=(\S+) w=(\S+) h=(\S+) d=(\S+)(?: lw=(\S+))?(?: cw=(\S+))?(?: tw=(\S+))?")
+FLOAT_RE = re.compile(r"FLOAT id=(\S+) cat=(\S+) w=(\S+) h=(\S+) d=(\S+)")
 PAPER_RE = re.compile(r"PAPER w=(\S+) h=(\S+)")
 ZREF_RE = re.compile(r"\\zref@newlabel\{([^}]+)\}\{(.*)\}$")
 
@@ -137,6 +139,23 @@ def parse_marks(src_dir: Path, main_tex: Path):
                           "w_pt": float(m.group(3).rstrip("pt")),
                           "h_pt": float(m.group(4).rstrip("pt")),
                           "d_pt": float(m.group(5).rstrip("pt"))})
+            continue
+        m = DISPLAY_RE.match(line)
+        if m:
+            def _pt(s):
+                return float(s.rstrip("pt")) if s else None
+            marks.append({"id": m.group(1), "cat": m.group(2), "kind": "display",
+                          "w_pt": float(m.group(3).rstrip("pt")),
+                          "h_pt": float(m.group(4).rstrip("pt")),
+                          "d_pt": float(m.group(5).rstrip("pt")),
+                          "lw_pt": _pt(m.group(6)), "cw_pt": _pt(m.group(7)), "tw_pt": _pt(m.group(8))})
+            continue
+        m = FLOAT_RE.match(line)
+        if m:
+            marks.append({"id": m.group(1), "cat": m.group(2), "kind": "float",
+                          "w_pt": float(m.group(3).rstrip("pt")),
+                          "h_pt": float(m.group(4).rstrip("pt")),
+                          "d_pt": float(m.group(5).rstrip("pt"))})
     # Attach positions
     for x in marks:
         x["pos"] = pos.get(x["id"])
@@ -146,23 +165,51 @@ def parse_marks(src_dir: Path, main_tex: Path):
 def derive_env_ranges(marks):
     """
     Walk marks in order; pair start/end per category with a stack.
-    Return list of dicts: {cat, start_idx, end_idx, start_mark, end_mark}.
-    Also collect IMG marks as separate list.
+    Return (ranges, imgs, displays):
+      ranges   : list of {cat, start, end} for env-mark pairs
+      imgs     : list of IMG-kind marks (from \\includegraphics)
+      displays : list of DISPLAY-kind marks (from sbox-measured display math)
     """
     stack_per_cat = defaultdict(list)
     ranges = []
     imgs = []
+    displays = []
+    floats = []
+    last_end_per_cat = defaultdict(list)  # to pair FLOAT to preceding end mark
     for i, m in enumerate(marks):
         if m["kind"] == "img":
-            imgs.append(m)
-            continue
-        if m["role"] == "start":
+            imgs.append(m); continue
+        if m["kind"] == "display":
+            displays.append(m); continue
+        if m["kind"] == "float":
+            floats.append(m); continue
+        if m.get("role") == "start":
             stack_per_cat[m["cat"]].append(i)
-        elif m["role"] == "end":
+        elif m.get("role") == "end":
             if stack_per_cat[m["cat"]]:
                 si = stack_per_cat[m["cat"]].pop()
                 ranges.append({"cat": m["cat"], "start": marks[si], "end": m})
-    return ranges, imgs
+                # also pair to most recent FLOAT record (which we don't know yet — after this loop we'll do it)
+    # Link each FLOAT to the nearest preceding end mark range with matching cat
+    # FLOAT entries in bboxinfo order come AFTER the corresponding env's end mark
+    # (because \@endfloatbox fires after \AtEndEnvironment). So for each float,
+    # find the most recent env range with matching cat (remapped) that hasn't
+    # been linked yet.
+    cat_of_captype = {"figure": "figure_cap", "figure*": "figure_cap",
+                      "table": "table_cap", "table*": "table_cap",
+                      "algorithm": "algorithm", "algorithm*": "algorithm"}
+    by_cat = defaultdict(list)
+    for r in ranges:
+        by_cat[r["cat"]].append(r)
+    consumed = set()
+    for fl in floats:
+        target_cat = cat_of_captype.get(fl["cat"], fl["cat"])
+        # find first unconsumed range with matching category
+        for r in by_cat.get(target_cat, []):
+            if id(r) in consumed: continue
+            r["float"] = fl
+            consumed.add(id(r)); break
+    return ranges, imgs, displays
 
 # ---------------------- Phase 6 — coordinate conversion ----------------------
 def sp_to_pdfpt(sp):
@@ -246,7 +293,7 @@ def rect_center_in_y(r, y_top, y_bot):
     return y_top <= cy <= y_bot
 
 # ---------------------- Phase 8 — category bbox build ----------------------
-def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_idx1, verbose=False):
+def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_idx1, verbose=False, displays=None):
     """
     Build category bboxes for this page.
     Categories produced: figure, figure_cap, table, table_cap, equation, listing.
@@ -262,8 +309,42 @@ def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_id
     blocks = page_content_blocks(page)
     page_w = page.rect.width
     page_h = page.rect.height
+    displays = displays or []
 
     out = []  # list of dicts: cat, bbox (pdf pt, top-left origin)
+
+    # Precise DISPLAY-math bboxes — from sbox-measured w/h/d + whatsit position.
+    # No PDF content heuristics needed: LaTeX's own layout gives us exact coords.
+    for disp in displays:
+        if disp.get("pos") is None: continue
+        x_sp, y_sp, pg = disp["pos"]
+        if pg != page_idx1: continue
+        x_pt = tex_pt_to_pdf_pt(sp_to_pdfpt(x_sp))
+        y_pt_bottom = tex_pt_to_pdf_pt(sp_to_pdfpt(y_sp))
+        y_baseline_from_top = page_h - y_pt_bottom
+        w_pt = tex_pt_to_pdf_pt(disp["w_pt"])
+        h_pt = tex_pt_to_pdf_pt(disp["h_pt"])
+        d_pt = tex_pt_to_pdf_pt(disp["d_pt"])
+        x1 = x_pt
+        x2 = x_pt + w_pt
+        y1 = y_baseline_from_top - h_pt
+        y2 = y_baseline_from_top + d_pt
+        x1 = max(0, min(page_w, x1)); x2 = max(0, min(page_w, x2))
+        y1 = max(0, min(page_h, y1)); y2 = max(0, min(page_h, y2))
+        if x2 - x1 < 2 or y2 - y1 < 2: continue
+        out.append({"cat": "equation", "bbox": (x1, y1, x2, y2),
+                    "src": f"DISPLAY:{disp['id']}"})
+        # equation_line: extend x to full column based on recorded textwidth
+        tw = disp.get("tw_pt")
+        if tw:
+            tw_pdf = tex_pt_to_pdf_pt(tw)
+            # Display math is centered within the textblock: line extends from
+            # math_cx - tw/2 to math_cx + tw/2
+            cx = 0.5 * (x1 + x2)
+            lx1 = max(0, cx - tw_pdf / 2)
+            lx2 = min(page_w, cx + tw_pdf / 2)
+            out.append({"cat": "equation_line", "bbox": (lx1, y1, lx2, y2),
+                        "src": f"DISPLAY:{disp['id']}-line"})
 
     # Precise IMG bboxes (category 'figure') — collect raw rects this page
     img_rects_this_page = []
@@ -351,22 +432,86 @@ def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_id
     assigned_imgs = set()
     consumed_subfigs = set()  # tikz ranges absorbed into a figure_cap
 
+    # Helper: compute LaTeX-native float bbox from start-mark + FLOAT dims.
+    def latex_float_bbox(g, er):
+        fl = er.get("float") if er else None
+        if not fl: return None
+        sm, em = g["sm"], g["em"]
+        if not sm.get("pos") or not em.get("pos"): return None
+        end_y_from_top = tex_sp_to_pdf_y(em["pos"][1], paper_h_pdf_pt)
+        start_x = tex_pt_to_pdf_pt(sp_to_pdfpt(sm["pos"][0]))
+        w = tex_pt_to_pdf_pt(fl["w_pt"])
+        h = tex_pt_to_pdf_pt(fl["h_pt"])
+        d = tex_pt_to_pdf_pt(fl["d_pt"])
+        y_top = end_y_from_top - h
+        y_bot = end_y_from_top + d
+        x_left = start_x
+        x_right = start_x + w
+        x_left = max(0, min(page_w, x_left)); x_right = max(0, min(page_w, x_right))
+        y_top = max(0, min(page_h, y_top)); y_bot = max(0, min(page_h, y_bot))
+        return (x_left, y_top, x_right, y_bot)
+
+    # Map env_ranges back to their raw source dicts to access the 'float' linkage
+    raw_ranges_by_g = {}
+    for er in env_ranges:
+        # we stored start/end marks; find the matching g in figure_cap_ranges etc.
+        pass  # skip explicit mapping; we'll look up float via start mark id
+
+    def find_float_for_g(g):
+        sm_id = g["sm"]["id"]; em_id = g["em"]["id"]
+        for er in env_ranges:
+            if er["start"]["id"] == sm_id and er["end"]["id"] == em_id:
+                return er.get("float")
+        return None
+
     # ---- figure_cap envs: emit outer 'figure_cap' + inner 'figure' ----
     for gi, g in enumerate(figure_cap_ranges):
-        cands, x_lo, x_hi = collect_candidates(g)
         sm, em = g["sm"], g["em"]
-        # figure_cap bbox = union of all content in range (clipped to lw)
-        if cands:
-            u = union_bbox([c["bbox"] for c in cands])
-            if g["x_lo"] is not None and g["x_hi"] is not None:
-                u = (max(u[0], g["x_lo"] - 4), u[1],
-                     min(u[2], g["x_hi"] + 4), u[3])
-            out.append({"cat": "figure_cap", "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
-        elif g["x_lo"] is not None and g["x_hi"] is not None:
-            u = (g["x_lo"], g["y_top"], g["x_hi"], g["y_bot"])
-            out.append({"cat": "figure_cap", "bbox": u, "src": f"ENV:{sm['id']}/{em['id']} (fb-lw)"})
-        else:
-            continue
+        # Prefer LaTeX-native bbox from FLOAT dimensions when available
+        fl_bbox = None
+        fl = find_float_for_g(g)
+        if fl:
+            sm_p = sm.get("pos"); em_p = em.get("pos")
+            if sm_p and em_p:
+                # Prefer start-mark + total vbox extent: the start mark is placed
+                # inside the float vbox near its top (just after any \fs@pre rule),
+                # so y_top ≈ start_mark_y. end_mark.y gives the reference point
+                # (baseline of last line); combined with vbox.ht + vbox.dp we
+                # get the total extent.
+                start_y_from_top = tex_sp_to_pdf_y(sm_p[1], paper_h_pdf_pt)
+                start_x = tex_pt_to_pdf_pt(sp_to_pdfpt(sm_p[0]))
+                w = tex_pt_to_pdf_pt(fl["w_pt"])
+                h = tex_pt_to_pdf_pt(fl["h_pt"])
+                d = tex_pt_to_pdf_pt(fl["d_pt"])
+                total_extent = h + d
+                fl_bbox = (max(0, start_x),
+                           max(0, start_y_from_top - 2),  # tiny pad upward for pre-rule
+                           min(page_w, start_x + w),
+                           min(page_h, start_y_from_top + total_extent + 2))
+                if fl_bbox[3] - fl_bbox[1] > 1 and fl_bbox[2] - fl_bbox[0] > 1:
+                    out.append({"cat": "figure_cap", "bbox": fl_bbox,
+                                "src": f"FLOAT:{fl['id']}"})
+        if fl_bbox is None:
+            # fallback: content-union approach (for broken float, cross-page, etc.)
+            cands, x_lo, x_hi = collect_candidates(g)
+            if cands:
+                u = union_bbox([c["bbox"] for c in cands])
+                if g["x_lo"] is not None and g["x_hi"] is not None:
+                    u = (max(u[0], g["x_lo"] - 4), u[1],
+                         min(u[2], g["x_hi"] + 4), u[3])
+                out.append({"cat": "figure_cap", "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
+            elif g["x_lo"] is not None and g["x_hi"] is not None:
+                u = (g["x_lo"], g["y_top"], g["x_hi"], g["y_bot"])
+                out.append({"cat": "figure_cap", "bbox": u, "src": f"ENV:{sm['id']}/{em['id']} (fb-lw)"})
+            else:
+                continue
+        # Always build candidates for inner-figure derivation
+        cands, x_lo, x_hi = collect_candidates(g)
+        if fl_bbox is not None:
+            # Refine y-range by FLOAT bbox for picking inner IMGs
+            g = dict(g)
+            g["y_top"] = fl_bbox[1] - 3
+            g["y_bot"] = fl_bbox[3] + 3
 
         # figure bbox = union of all IMGs inside this range, plus any tikz subfigs inside
         inside_imgs = []
@@ -580,29 +725,87 @@ def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_id
                     out.append({"cat": "equation_line", "bbox": line_u, "src": f"ENV:{sm['id']}/{em['id']} line"})
             continue
 
-        # Listings / algorithms / other (table_cap handled separately below): y-only
-        # but keep mark-x as a soft hint, widening x fallback to the detected column.
+        # Listings / algorithms: prefer LaTeX-native FLOAT bbox for algorithm
         if cat in ("listing", "algorithm"):
+            fl_bbox = None
+            if cat == "algorithm":
+                fl = find_float_for_g(g)
+                if fl:
+                    sm_p = sm.get("pos")
+                    if sm_p:
+                        start_y_from_top = tex_sp_to_pdf_y(sm_p[1], paper_h_pdf_pt)
+                        start_x = tex_pt_to_pdf_pt(sp_to_pdfpt(sm_p[0]))
+                        w = tex_pt_to_pdf_pt(fl["w_pt"])
+                        total_extent = tex_pt_to_pdf_pt(fl["h_pt"] + fl["d_pt"])
+                        fl_bbox = (max(0, start_x),
+                                   max(0, start_y_from_top - 20),  # algorithm top often has caption above start mark
+                                   min(page_w, start_x + w),
+                                   min(page_h, start_y_from_top + total_extent + 2))
+                        if fl_bbox[3] - fl_bbox[1] > 1 and fl_bbox[2] - fl_bbox[0] > 1:
+                            out.append({"cat": cat, "bbox": fl_bbox, "src": f"FLOAT:{fl['id']}"})
+                            continue
+            # fallback: y-only + caption search
             cands = collect_candidates_y_only(g)
+            if cat == "algorithm":
+                CAP_ALG = re.compile(r"^\s*(Algorithm|Alg\.?|算法)\s*\d", re.IGNORECASE)
+                for b in blocks:
+                    if b["kind"] != "text": continue
+                    bb = b["bbox"]; bcy = 0.5*(bb[1]+bb[3])
+                    if not CAP_ALG.match(b.get("text", "")): continue
+                    if g["y_top"] - 60 <= bcy <= g["y_top"] + 5:
+                        if b not in cands:
+                            cands.append(b)
+                for b in blocks:
+                    if b["kind"] != "draw": continue
+                    bb = b["bbox"]
+                    if g["y_top"] - 70 <= bb[1] <= g["y_top"] + 5 and (bb[2] - bb[0]) > 100:
+                        if b not in cands:
+                            cands.append(b)
             if not cands:
                 continue
             u = union_bbox([c["bbox"] for c in cands])
             out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
             continue
 
-        # table_cap — use mark x-range (reliable for floats)
-        cands, x_lo, x_hi = collect_candidates(g)
-        if not cands:
+        # table_cap — prefer LaTeX-native FLOAT bbox (start + total extent)
+        fl_bbox = None
+        fl = find_float_for_g(g)
+        if fl:
+            sm_p = sm.get("pos")
+            if sm_p:
+                start_y_from_top = tex_sp_to_pdf_y(sm_p[1], paper_h_pdf_pt)
+                start_x = tex_pt_to_pdf_pt(sp_to_pdfpt(sm_p[0]))
+                w = tex_pt_to_pdf_pt(fl["w_pt"])
+                total_extent = tex_pt_to_pdf_pt(fl["h_pt"] + fl["d_pt"])
+                fl_bbox = (max(0, start_x),
+                           max(0, start_y_from_top - 2),
+                           min(page_w, start_x + w),
+                           min(page_h, start_y_from_top + total_extent + 2))
+                if fl_bbox[3] - fl_bbox[1] > 1 and fl_bbox[2] - fl_bbox[0] > 1:
+                    out.append({"cat": cat, "bbox": fl_bbox, "src": f"FLOAT:{fl['id']}"})
+        if fl_bbox is None:
+            cands, x_lo, x_hi = collect_candidates(g)
+            if not cands:
+                if g["x_lo"] is not None and g["x_hi"] is not None:
+                    u = (g["x_lo"], g["y_top"], g["x_hi"], g["y_bot"])
+                    out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']} (fb-lw)"})
+                continue
+            u = union_bbox([c["bbox"] for c in cands])
             if g["x_lo"] is not None and g["x_hi"] is not None:
-                u = (g["x_lo"], g["y_top"], g["x_hi"], g["y_bot"])
-                out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']} (fb-lw)"})
-            continue
-        u = union_bbox([c["bbox"] for c in cands])
-        if g["x_lo"] is not None and g["x_hi"] is not None:
-            u = (max(u[0], g["x_lo"] - 4), u[1],
-                 min(u[2], g["x_hi"] + 4), u[3])
-        out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
+                u = (max(u[0], g["x_lo"] - 4), u[1],
+                     min(u[2], g["x_hi"] + 4), u[3])
+            out.append({"cat": cat, "bbox": u, "src": f"ENV:{sm['id']}/{em['id']}"})
+
+        # Derive 'table' (no caption) from content within the float bbox/y-range
         if cat == "table_cap":
+            # use FLOAT-derived range if available, else env y-range
+            if fl_bbox is not None:
+                g_inner = dict(g)
+                g_inner["y_top"] = fl_bbox[1] - 3
+                g_inner["y_bot"] = fl_bbox[3] + 3
+                cands, _, _ = collect_candidates(g_inner)
+            else:
+                cands, _, _ = collect_candidates(g)
             cap_bbs = [c["bbox"] for c in cands if c["kind"] == "text" and CAP_TAB.search(c.get("text",""))]
             noncap = [c["bbox"] for c in cands if c["bbox"] not in cap_bbs]
             if noncap:
@@ -644,6 +847,7 @@ def build_page_bboxes(page: fitz.Page, env_ranges, imgs, paper_h_pdf_pt, page_id
 
 # ---------------------- Phase 9 — render + YOLO output ----------------------
 def render_and_emit(pdf_path: Path, paper_info, env_ranges, imgs, out_dir: Path, dpi=150):
+    displays = paper_info.get("displays", [])
     out_dir.mkdir(parents=True, exist_ok=True)
     img_dir = out_dir / "images"; img_dir.mkdir(exist_ok=True)
     lbl_dir = out_dir / "labels"; lbl_dir.mkdir(exist_ok=True)
@@ -664,7 +868,7 @@ def render_and_emit(pdf_path: Path, paper_info, env_ranges, imgs, out_dir: Path,
         img.save(img_path)
 
         # Use the actual page height (not paper_info which could be wrong for first-page)
-        bboxes = build_page_bboxes(page, env_ranges, imgs, page_h_pdf, i+1)
+        bboxes = build_page_bboxes(page, env_ranges, imgs, page_h_pdf, i+1, displays=displays)
 
         # Write YOLO labels (normalized cx,cy,w,h)
         lbl_lines = []
@@ -728,11 +932,11 @@ def run(src_dir: Path, out_dir: Path, dpi=150):
     # positions resolved count
     with_pos = sum(1 for m in marks if m.get("pos"))
     print(f"[marks] resolved positions: {with_pos}/{len(marks)}")
-    env_ranges, imgs = derive_env_ranges(marks)
-    print(f"[ranges] env={len(env_ranges)} img={len(imgs)}")
+    env_ranges, imgs, displays = derive_env_ranges(marks)
+    print(f"[ranges] env={len(env_ranges)} img={len(imgs)} display={len(displays)}")
     # prepare class map
     cls_map = {c: i for i, c in enumerate(CLASS_LIST)}
-    paper_info = {"paper_h_pdf_pt": paper_h_pdf_pt, "class_map": cls_map}
+    paper_info = {"paper_h_pdf_pt": paper_h_pdf_pt, "class_map": cls_map, "displays": displays}
     records = render_and_emit(pdf, paper_info, env_ranges, imgs, out_dir, dpi=dpi)
     # write class names file
     (out_dir / "classes.txt").write_text("\n".join(CLASS_LIST))

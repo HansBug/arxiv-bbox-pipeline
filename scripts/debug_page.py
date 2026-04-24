@@ -20,7 +20,7 @@ if not main_tex.exists():
 
 parsed = parse_marks(paper, main_tex)
 marks = parsed["marks"]
-env_ranges, imgs = derive_env_ranges(marks)
+env_ranges, imgs, displays = derive_env_ranges(marks)
 pdf = fitz.open(str(main_tex.with_suffix(".pdf")))
 page = pdf[page_idx-1]
 page_h = page.rect.height

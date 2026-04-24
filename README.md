@@ -79,6 +79,42 @@ arxiv-bbox-pipeline/
 The pipeline has three layers of dependencies; the LaTeX side is the one
 that needs the most care because every arXiv paper ships its own preamble.
 
+## Status (2026-04-24)
+
+The bbox extraction has two LaTeX-native precision paths:
+
+1. **Floats** (`figure`/`figure*`/`table`/`table*`/`algorithm`): the `bboxmark`
+   package patches `\@endfloatbox` so that, once LaTeX closes the float's
+   internal vbox, the *exact* w/h/d of `\@currbox` is written to `.bboxinfo`.
+   Combined with the start-mark whatsit placed at the top of the vbox, the
+   Python side reconstructs `bbox = (start_x, start_y, start_x + w, start_y + h + d)`.
+   This is the same measurement LaTeX itself uses for page layout.
+2. **Display math** (`equation`/`equation*`/`displaymath`): `\RenewEnviron`
+   from the `environ` package captures the body into `\BODY`, and
+   `\sbox{\bbox@mbox}{$\displaystyle\BODY$}` measures the *tight* math box.
+   A zero-width `\rlap{\hbox{\zsavepos}}` whatsit is placed at the left edge
+   of the math inside the re-rendered equation; bbox = `(x, y - h, x + w, y + d)`.
+3. `\includegraphics` is wrapped in `\sbox` for the same reason.
+4. Multi-row math (`align`/`gather`/…), `lstlisting`, `tikzpicture`,
+   `wrapfigure` use start/end env marks; the Python pipeline unions
+   line-level PDF content in the mark range (falls back to content detection
+   when `\sbox` measurement is infeasible).
+
+Verified: rendering an arxiv paper with and without `\usepackage{bboxmark}`
+produces **byte-identical page pixels** (see `scripts/diff_pdfs.py`). The
+instrumentation adds only invisible `\pdfsavepos` whatsits and immediate
+writes to an external file.
+
+Known quirks:
+
+- `\RenewEnviron{align}` / `\RenewEnviron{gather}` etc. are not attempted —
+  amsmath's internal `\halign` machinery doesn't survive being re-emitted
+  inside a measurement box. These envs use start/end marks + line-level
+  content union instead.
+- Float h/d reported by `\@currbox` is natural-box dimensions; for floats
+  whose content has been pushed below (e.g. `\vfill` inside), the bbox may
+  exclude some bottom whitespace that LaTeX considers outside the vbox.
+
 ### 1. Python
 
 ```bash
